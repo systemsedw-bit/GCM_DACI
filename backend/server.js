@@ -2,7 +2,7 @@ const express = require('express');
 const app = express();
 
 app.get('/', (req, res) => {
-    res.send('SGM-DACI funcionando correctamente');
+    res.send('Sistema SGM-DACI activo - módulo mantenimiento implementado');
 });
 
 app.listen(3000, () => {
