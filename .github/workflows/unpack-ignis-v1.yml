@@ -1,0 +1,65 @@
+name: Unpack IGNIS V1 Source
+
+on:
+  push:
+    branches:
+      - ignis-v1-unpack-test-final
+      - ignis-v1-backend-real
+    paths:
+      - 'ignis-pack/**'
+      - 'vercel-install.sh'
+      - '.github/workflows/unpack-ignis-v1.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  unpack:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Reconstruct IGNIS source
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat ignis-pack/part*.b64 | base64 -d > /tmp/ignis-source.tar.xz
+          tar -xJf /tmp/ignis-source.tar.xz -C .
+          rm -rf ignis-pack backend frontend vercel-install.sh
+
+          cat > .env.production <<'ENVEOF'
+          VITE_SUPABASE_URL=https://zqkzzagwviapqfwkruex.supabase.co
+          VITE_SUPABASE_PUBLISHABLE_KEY=sb_publishable_MkZNE99uVrA3bvKBc9Dd6A_zROr6KQd
+          VITE_DEMO_AUTH=false
+          ENVEOF
+
+          cat > vercel.json <<'JSONEOF'
+          {
+            "$schema": "https://openapi.vercel.sh/vercel.json",
+            "framework": "vite",
+            "buildCommand": "npm run build",
+            "outputDirectory": "dist",
+            "rewrites": [
+              { "source": "/(.*)", "destination": "/index.html" }
+            ]
+          }
+          JSONEOF
+
+      - name: Commit expanded application
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          git commit -m "chore: expand IGNIS V1 application source"
+          git push origin HEAD:${GITHUB_REF_NAME}
