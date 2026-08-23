@@ -57,13 +57,18 @@ export default function LoginPage() {
   }
 
   async function handleGoogle() {
-    setError(''); setNotice(''); setLoading('google')
-    try { await signInWithGoogle() }
-    catch (err) {
-      setError(err instanceof Error ? err.message : 'No se pudo iniciar sesión con Google.')
-      setLoading('')
-    }
+  setError(''); setNotice('')
+  if (googleAuth !== 'enabled') {
+    setNotice(googleAuth === 'checking' ? 'Verificando Google OAuth…' : 'Google OAuth está pendiente de activación en Supabase. Usa correo y contraseña mientras se completa la configuración.')
+    return
   }
+  setLoading('google')
+  try { await signInWithGoogle() }
+  catch (err) {
+    setError(err instanceof Error ? err.message : 'No se pudo iniciar sesión con Google.')
+    setLoading('')
+  }
+}
 
   async function handleReset() {
     setError(''); setNotice('')
