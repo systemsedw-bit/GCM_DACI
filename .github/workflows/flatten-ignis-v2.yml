@@ -1,0 +1,229 @@
+name: Finalize IGNIS V1 clean Vercel structure
+
+on:
+  push:
+    branches:
+      - ignis-v1-backend-real
+    paths:
+      - '.github/workflows/flatten-ignis-v2.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  finalize:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ignis-v1-backend-real
+          fetch-depth: 0
+
+      - name: Materialize source if still packed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d runtime-pack-fixed ]; then
+            cat runtime-pack-fixed/part*.b64 > /tmp/ignis-runtime.b64
+            echo "9f7d3aa31e1692af6fc61664a9511a4bb3bedeb39af9dfda590559380556f8ea  /tmp/ignis-runtime.b64" | sha256sum -c -
+            base64 -d /tmp/ignis-runtime.b64 > /tmp/ignis-runtime.tar.xz
+            echo "d3a78c55a95ac36e790d2416ba047bd82f5accc8e28c48deb13b02076e0f7240  /tmp/ignis-runtime.tar.xz" | sha256sum -c -
+            tar -xJf /tmp/ignis-runtime.tar.xz -C .
+          fi
+          test -f src/main.tsx
+          test -f src/App.tsx
+          test -f src/lib/auth.ts
+          test -f src/pages/LoginPage.tsx
+
+      - name: Apply permanent Google provider detection
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          from pathlib import Path
+
+          auth_path = Path('src/lib/auth.ts')
+          auth = auth_path.read_text(encoding='utf-8')
+          if 'getGoogleAuthAvailability' not in auth:
+              marker = "export const DEMO_AUTH_KEY = 'ignis_demo_session_v084'\n"
+              if marker not in auth:
+                  raise SystemExit('auth.ts marker missing')
+              availability = """export const DEMO_AUTH_KEY = 'ignis_demo_session_v084'
+
+          export type GoogleAuthAvailability = 'checking' | 'enabled' | 'disabled' | 'unavailable'
+
+          export async function getGoogleAuthAvailability(): Promise<GoogleAuthAvailability> {
+            const url = import.meta.env.VITE_SUPABASE_URL
+            const key = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY || import.meta.env.VITE_SUPABASE_ANON_KEY
+            if (!url || !key) return 'unavailable'
+            try {
+              const response = await fetch(`${url}/auth/v1/settings`, { headers: { apikey: key } })
+              if (!response.ok) return 'unavailable'
+              const settings = await response.json() as { external?: Record<string, boolean> }
+              return settings?.external?.google === true ? 'enabled' : 'disabled'
+            } catch {
+              return 'unavailable'
+            }
+          }
+          """
+              auth = auth.replace(marker, availability)
+
+          fn_start = auth.find('export async function signInWithGoogle()')
+          if fn_start < 0:
+              raise SystemExit('signInWithGoogle missing')
+          brace = auth.find('{', fn_start)
+          depth = 0
+          fn_end = None
+          for i in range(brace, len(auth)):
+              if auth[i] == '{': depth += 1
+              elif auth[i] == '}':
+                  depth -= 1
+                  if depth == 0:
+                      fn_end = i + 1
+                      break
+          if fn_end is None:
+              raise SystemExit('signInWithGoogle malformed')
+          replacement = """export async function signInWithGoogle() {
+            if (!supabase) throw new Error('Supabase no está configurado. Completa las variables de entorno antes de usar Google.')
+            const availability = await getGoogleAuthAvailability()
+            if (availability !== 'enabled') throw new Error('Google OAuth todavía no está habilitado en Supabase. Usa correo y contraseña mientras se completa la configuración.')
+            const { data, error } = await supabase.auth.signInWithOAuth({
+              provider: 'google',
+              options: { redirectTo: window.location.origin },
+            })
+            if (error) throw error
+            return data
+          }"""
+          auth = auth[:fn_start] + replacement + auth[fn_end:]
+          auth_path.write_text(auth, encoding='utf-8')
+
+          login_path = Path('src/pages/LoginPage.tsx')
+          login = login_path.read_text(encoding='utf-8')
+          login = login.replace("import { FormEvent, useState } from 'react'", "import { FormEvent, useEffect, useState } from 'react'")
+          if 'getGoogleAuthAvailability' not in login:
+              login = login.replace('  createDemoSession,\n', '  createDemoSession,\n  getGoogleAuthAvailability,\n  type GoogleAuthAvailability,\n')
+          marker = "  const [notice, setNotice] = useState('')\n"
+          if 'const [googleAuth' not in login:
+              if marker not in login:
+                  raise SystemExit('Login state marker missing')
+              login = login.replace(marker, marker + "  const [googleAuth, setGoogleAuth] = useState<GoogleAuthAvailability>('checking')\n\n  useEffect(() => {\n    let active = true\n    getGoogleAuthAvailability().then(status => { if (active) setGoogleAuth(status) })\n    return () => { active = false }\n  }, [])\n")
+
+          handle_start = login.find('  async function handleGoogle()')
+          if handle_start < 0:
+              raise SystemExit('handleGoogle missing')
+          brace = login.find('{', handle_start)
+          depth = 0
+          handle_end = None
+          for i in range(brace, len(login)):
+              if login[i] == '{': depth += 1
+              elif login[i] == '}':
+                  depth -= 1
+                  if depth == 0:
+                      handle_end = i + 1
+                      break
+          replacement = """  async function handleGoogle() {
+            setError(''); setNotice('')
+            if (googleAuth !== 'enabled') {
+              setNotice(googleAuth === 'checking' ? 'Verificando Google OAuth…' : 'Google OAuth está pendiente de activación en Supabase. Usa correo y contraseña mientras se completa la configuración.')
+              return
+            }
+            setLoading('google')
+            try { await signInWithGoogle() }
+            catch (err) {
+              setError(err instanceof Error ? err.message : 'No se pudo iniciar sesión con Google.')
+              setLoading('')
+            }
+          }"""
+          login = login[:handle_start] + replacement + login[handle_end:]
+
+          old = '<button className="auth-google" type="button" onClick={handleGoogle} disabled={Boolean(loading)}>'
+          new = '<button className="auth-google" type="button" onClick={handleGoogle} disabled={Boolean(loading) || googleAuth !== \'enabled\'} title={googleAuth === \'disabled\' ? \'Google OAuth está pendiente de activación en Supabase.\' : undefined}>'
+          if old in login:
+              login = login.replace(old, new)
+          label = "<GoogleMark/>{loading==='google'?'Conectando…':'Continuar con Google'}"
+          dynamic = "<GoogleMark/>{loading==='google'?'Conectando…':googleAuth==='checking'?'Verificando Google…':googleAuth==='enabled'?'Continuar con Google':'Google · pendiente de activación'}"
+          if label in login:
+              login = login.replace(label, dynamic)
+          message = "        {!googleAuthEnabled&&<p className=\"mt-2 text-center text-xs text-slate-500\">Usa correo y contraseña mientras se completa la activación de Google OAuth.</p>}\n"
+          login = login.replace(message, '')
+          if 'Usa correo y contraseña mientras se completa la activación de Google OAuth.</p>' not in login:
+              button_end = '        </button>\n\n        <div className="auth-divider">'
+              insert = '        </button>\n        {googleAuth !== \'enabled\' && googleAuth !== \'checking\' && <p className="mt-2 text-center text-sm text-slate-500">Usa correo y contraseña mientras se completa la activación de Google OAuth.</p>}\n\n        <div className="auth-divider">'
+              if button_end in login:
+                  login = login.replace(button_end, insert)
+          login_path.write_text(login, encoding='utf-8')
+          PY
+
+      - name: Normalize project for native Vercel build
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          import json
+          from pathlib import Path
+          p = Path('package.json')
+          pkg = json.loads(p.read_text(encoding='utf-8'))
+          pkg['name'] = 'ignis-cotizador-v1'
+          pkg['private'] = True
+          pkg['version'] = '1.0.0'
+          pkg['type'] = 'module'
+          scripts = pkg.setdefault('scripts', {})
+          scripts['dev'] = 'vite'
+          scripts['build'] = 'vite build'
+          scripts['typecheck'] = 'tsc -b --pretty false'
+          scripts['preview'] = 'vite preview'
+          if not pkg.get('dependencies', {}).get('react'):
+              raise SystemExit('React dependency missing')
+          if not pkg.get('devDependencies', {}).get('vite'):
+              raise SystemExit('Vite dependency missing')
+          p.write_text(json.dumps(pkg, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+          PY
+          cat > vercel.json <<'EOF'
+          {
+            "$schema": "https://openapi.vercel.sh/vercel.json",
+            "framework": "vite",
+            "buildCommand": "npm run build",
+            "outputDirectory": "dist",
+            "rewrites": [
+              { "source": "/(.*)", "destination": "/index.html" }
+            ]
+          }
+          EOF
+          rm -f .env.local .env.production
+          touch .gitignore
+          for rule in 'node_modules/' 'dist/' '.env' '.env.local' '.env.production' '.env.*' '!.env.example'; do
+            grep -Fxq "$rule" .gitignore || echo "$rule" >> .gitignore
+          done
+
+      - name: Remove obsolete deployment artifacts
+        shell: bash
+        run: |
+          rm -rf ignis-pack ignis-pack-v2 ignis-pack-v3 runtime-pack runtime-pack-fixed
+          rm -f vercel-install.sh
+
+      - name: Validate direct-root application
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in package.json index.html vite.config.ts vercel.json src/main.tsx src/App.tsx src/lib/auth.ts src/pages/LoginPage.tsx; do test -f "$f"; done
+          grep -q 'getGoogleAuthAvailability' src/lib/auth.ts
+          grep -q 'googleAuth' src/pages/LoginPage.tsx
+          test ! -e vercel-install.sh
+          test ! -d runtime-pack-fixed
+          test ! -d ignis-pack
+
+      - name: Commit normalized root
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No structural changes required."
+          else
+            git commit -m "deploy: standardize IGNIS V1 root for Vercel"
+            git push origin HEAD:ignis-v1-backend-real
+          fi
